@@ -421,82 +421,7 @@ async def join_meeting(tag: str, page, meeting_url: str, passcode: str,
                 await log(queue, f"{tag} ❌ Join button not found — giving up.")
                 return
 
-        # ── 9. Post-join: camera off again (in-meeting toolbar) ───────────
-        await page.wait_for_timeout(4000)
-
-        try:
-            video_btn = await find_first(page, [
-                "button[aria-label='Stop Video']",
-                "button[aria-label='Turn off video']",
-                "button[aria-label='Start Video']",
-                "button[data-testid*='video-button']",
-                "button[class*='video-button']",
-                "button[class*='VideoButton']",
-            ], timeout=5000)
-
-            if video_btn:
-                aria_label = await video_btn.get_attribute("aria-label") or ""
-                btn_text   = await video_btn.text_content() or ""
-                if "Stop Video" in aria_label or "Turn off video" in aria_label or "Stop Video" in btn_text:
-                    await video_btn.click(force=True)
-                    await log(queue, f"{tag} 📷 Camera turned OFF (in-meeting).")
-                elif "Start Video" in aria_label or "Start Video" in btn_text:
-                    await log(queue, f"{tag} 📷 Camera already OFF (in-meeting).")
-                else:
-                    await video_btn.click(force=True)
-                    await log(queue, f"{tag} 📷 Camera toggled via click (in-meeting).")
-            else:
-                turned_off = await page.evaluate("""
-                    () => {
-                        for (const btn of document.querySelectorAll('button')) {
-                            const label = (btn.getAttribute('aria-label') || btn.innerText || '').toLowerCase();
-                            if (label.includes('stop video') || label.includes('turn off video')) {
-                                if (!btn.disabled) { btn.click(); return true; }
-                            }
-                        }
-                        return false;
-                    }
-                """)
-                if turned_off:
-                    await log(queue, f"{tag} 📷 Camera turned OFF via JS (in-meeting).")
-                else:
-                    await log(queue, f"{tag} ⚠️  Camera may already be off (in-meeting).")
-        except Exception as e:
-            await log(queue, f"{tag} ⚠️  Camera control error (in-meeting): {e}")
-
-        # ── 10. Mic: join audio and ensure muted ──────────────────────────
-        try:
-            mic_btn = await find_first(page, [
-                "button[aria-label='Mute']",
-                "button[aria-label='Unmute']",
-                "button[aria-label='Join Audio']",
-            ], timeout=3000)
-            if mic_btn:
-                aria_label = await mic_btn.get_attribute("aria-label") or ""
-                if "Unmute" in aria_label:
-                    await log(queue, f"{tag} 🎤 Microphone is already muted (in-meeting).")
-                elif "Join Audio" in aria_label:
-                    await mic_btn.click(force=True)
-                    await log(queue, f"{tag} 🎤 Joined audio (in-meeting).")
-                    
-                    # wait a bit for audio to connect, then check if we need to mute
-                    await page.wait_for_timeout(2000)
-                    mute_btn = await find_first(page, [
-                        "button[aria-label='Mute']",
-                        "button[aria-label='Unmute']",
-                    ], timeout=3000)
-                    if mute_btn:
-                        mute_aria = await mute_btn.get_attribute("aria-label") or ""
-                        if "Mute" in mute_aria and "Unmute" not in mute_aria:
-                            await mute_btn.click(force=True)
-                            await log(queue, f"{tag} 🎤 Microphone muted after joining audio (in-meeting).")
-                elif "Mute" in aria_label:
-                    await mic_btn.click(force=True)
-                    await log(queue, f"{tag} 🎤 Microphone muted (in-meeting).")
-        except Exception as e:
-            await log(queue, f"{tag} ⚠️  Mic control error (in-meeting): {e}")
-
-        # ── 11. Wait for admission ────────────────────────────────────────
+        # ── 9. Wait for admission ────────────────────────────────────────
         await log(queue, f"{tag} ⏳ Waiting to be admitted ...")
         waited = 0
         while waited < 600:
@@ -530,6 +455,92 @@ async def join_meeting(tag: str, page, meeting_url: str, passcode: str,
                         joined_event.set()
                         winner_page["page"] = page
                         await log(queue, f"🏆 {tag} is the WINNER — '{name}'.")
+
+                # ── Post-join: camera off again (in-meeting toolbar) ───────────
+                await page.wait_for_timeout(4000)
+
+                try:
+                    video_btn = await find_first(page, [
+                        "button[aria-label='Stop Video']",
+                        "button[aria-label='Turn off video']",
+                        "button[aria-label='Start Video']",
+                        "button[data-testid*='video-button']",
+                        "button[class*='video-button']",
+                        "button[class*='VideoButton']",
+                    ], timeout=5000)
+
+                    if video_btn:
+                        aria_label = await video_btn.get_attribute("aria-label") or ""
+                        btn_text   = await video_btn.text_content() or ""
+                        if "Stop Video" in aria_label or "Turn off video" in aria_label or "Stop Video" in btn_text:
+                            await video_btn.click(force=True)
+                            await log(queue, f"{tag} 📷 Camera turned OFF (in-meeting).")
+                        elif "Start Video" in aria_label or "Start Video" in btn_text:
+                            await log(queue, f"{tag} 📷 Camera already OFF (in-meeting).")
+                        else:
+                            await video_btn.click(force=True)
+                            await log(queue, f"{tag} 📷 Camera toggled via click (in-meeting).")
+                    else:
+                        turned_off = await page.evaluate("""
+                            () => {
+                                for (const btn of document.querySelectorAll('button')) {
+                                    const label = (btn.getAttribute('aria-label') || btn.innerText || '').toLowerCase();
+                                    if (label.includes('stop video') || label.includes('turn off video')) {
+                                        if (!btn.disabled) { btn.click(); return true; }
+                                    }
+                                }
+                                return false;
+                            }
+                        """)
+                        if turned_off:
+                            await log(queue, f"{tag} 📷 Camera turned OFF via JS (in-meeting).")
+                        else:
+                            await log(queue, f"{tag} ⚠️  Camera may already be off (in-meeting).")
+                except Exception as e:
+                    await log(queue, f"{tag} ⚠️  Camera control error (in-meeting): {e}")
+
+                # ── Mic: join audio and ensure muted ──────────────────────────
+                try:
+                    mic_btn = await find_first(page, [
+                        "button[aria-label='Mute']",
+                        "button[aria-label='Unmute']",
+                        "button[aria-label='Join Audio']",
+                    ], timeout=3000)
+                    if mic_btn:
+                        aria_label = await mic_btn.get_attribute("aria-label") or ""
+                        if "Unmute" in aria_label:
+                            await log(queue, f"{tag} 🎤 Microphone is already muted (in-meeting).")
+                        elif "Join Audio" in aria_label:
+                            await mic_btn.click(force=True)
+                            await log(queue, f"{tag} 🎤 Clicked Join Audio (in-meeting).")
+
+                            # click "Join Audio by Computer" to fully connect audio
+                            await page.wait_for_timeout(2000)
+                            join_computer_audio = await find_first(page, [
+                                "button:has-text('Join Audio by Computer')",
+                                "button.join-audio-by-voip__join-btn",
+                            ], timeout=3000)
+                            if join_computer_audio:
+                                await join_computer_audio.click(force=True)
+                                await log(queue, f"{tag} 🎤 Joined audio by computer (in-meeting).")
+
+                            # wait a bit for audio to connect, then check if we need to mute
+                            await page.wait_for_timeout(2000)
+                            mute_btn = await find_first(page, [
+                                "button[aria-label='Mute']",
+                                "button[aria-label='Unmute']",
+                            ], timeout=3000)
+                            if mute_btn:
+                                mute_aria = await mute_btn.get_attribute("aria-label") or ""
+                                if "Mute" in mute_aria and "Unmute" not in mute_aria:
+                                    await mute_btn.click(force=True)
+                                    await log(queue, f"{tag} 🎤 Microphone muted after joining audio (in-meeting).")
+                        elif "Mute" in aria_label:
+                            await mic_btn.click(force=True)
+                            await log(queue, f"{tag} 🎤 Microphone muted (in-meeting).")
+                except Exception as e:
+                    await log(queue, f"{tag} ⚠️  Mic control error (in-meeting): {e}")
+
                 return
 
             await log(queue, f"{tag} ⏳ Waiting room ... ({waited}s)")
@@ -667,6 +678,29 @@ async def run_bot(session_id: str, req: BotRequest,
                 break
             mins, secs = divmod(remaining, 60)
             await log(queue, f"⏱️  {mins:02d}:{secs:02d} remaining ...")
+
+            # Periodically handle "Recording" or other popups
+            try:
+                dismissed = await winning_page.evaluate("""
+                    () => {
+                        const buttons = Array.from(document.querySelectorAll('button'));
+                        for (const btn of buttons) {
+                            const text = btn.innerText.trim().toLowerCase();
+                            if (text === 'got it' || text === 'continue' || text === 'i agree') {
+                                if (!btn.disabled && btn.offsetParent !== null) {
+                                    btn.click();
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                """)
+                if dismissed:
+                    await log(queue, f"🛡️  Handled popup during meeting stay.")
+            except Exception:
+                pass
+
             await asyncio.sleep(30)
 
         # ── Leave ─────────────────────────────────────────────────────────
