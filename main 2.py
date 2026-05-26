@@ -302,25 +302,27 @@ async def join_meeting(tag: str, page, meeting_url: str, passcode: str,
             await name_input.fill(name)
             await log(queue, f"{tag} 📝 Name set to '{name}'.")
         else:
-            set_ok = await page.evaluate(f"""
-                () => {{
-                    const sels = [
-                        '#input-for-name', '#inputname',
-                        'input[placeholder*="name"]',
-                        'input[placeholder*="Name"]'
-                    ];
-                    for (const s of sels) {{
-                        const el = document.querySelector(s);
-                        if (el) {{
-                            el.value = '{name.replace("'", "\\'")}';
-                            el.dispatchEvent(new Event('input',  {{bubbles:true}}));
-                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
-                            return true;
-                        }}
-                    }}
-                    return false;
-                }}
-            """)
+            escaped_name = name.replace("\\", "\\\\").replace("'", "\\'")
+            set_ok = await page.evaluate(
+                "(name) => {"
+                "    const sels = ["
+                "        '#input-for-name', '#inputname',"
+                "        'input[placeholder*=\"name\"]',"
+                "        'input[placeholder*=\"Name\"]'"
+                "    ];"
+                "    for (const s of sels) {"
+                "        const el = document.querySelector(s);"
+                "        if (el) {"
+                "            el.value = name;"
+                "            el.dispatchEvent(new Event('input',  {bubbles:true}));"
+                "            el.dispatchEvent(new Event('change', {bubbles:true}));"
+                "            return true;"
+                "        }"
+                "    }"
+                "    return false;"
+                "}",
+                name,
+            )
             if set_ok:
                 await log(queue, f"{tag} 📝 Name set via JS: '{name}'.")
             else:
@@ -465,36 +467,44 @@ async def join_meeting(tag: str, page, meeting_url: str, passcode: str,
             await log(queue, f"{tag} ⚠️  Camera control error (in-meeting): {e}")
 
         # ── 10. Mic: join audio and ensure muted ──────────────────────────
-        try:
-            mic_btn = await find_first(page, [
-                "button[aria-label='Mute']",
-                "button[aria-label='Unmute']",
-                "button[aria-label='Join Audio']",
-            ], timeout=3000)
-            if mic_btn:
-                aria_label = await mic_btn.get_attribute("aria-label") or ""
-                if "Unmute" in aria_label:
-                    await log(queue, f"{tag} 🎤 Microphone is already muted (in-meeting).")
-                elif "Join Audio" in aria_label:
-                    await mic_btn.click(force=True)
-                    await log(queue, f"{tag} 🎤 Joined audio (in-meeting).")
-                    
-                    # wait a bit for audio to connect, then check if we need to mute
-                    await page.wait_for_timeout(2000)
-                    mute_btn = await find_first(page, [
-                        "button[aria-label='Mute']",
-                        "button[aria-label='Unmute']",
-                    ], timeout=3000)
-                    if mute_btn:
-                        mute_aria = await mute_btn.get_attribute("aria-label") or ""
-                        if "Mute" in mute_aria and "Unmute" not in mute_aria:
-                            await mute_btn.click(force=True)
-                            await log(queue, f"{tag} 🎤 Microphone muted after joining audio (in-meeting).")
-                elif "Mute" in aria_label:
-                    await mic_btn.click(force=True)
-                    await log(queue, f"{tag} 🎤 Microphone muted (in-meeting).")
-        except Exception as e:
-            await log(queue, f"{tag} ⚠️  Mic control error (in-meeting): {e}")
+        # Try up to 3 times — Zoom's toolbar takes a moment to render after admit.
+        for attempt in range(3):
+            try:
+                mic_btn = await find_first(page, [
+                    "button[aria-label='Mute']",
+                    "button[aria-label='Unmute']",
+                    "button[aria-label='Join Audio']",
+                    "button[aria-label*='Join Audio']",
+                ], timeout=3000)
+                if mic_btn:
+                    aria_label = await mic_btn.get_attribute("aria-label") or ""
+                    if "Unmute" in aria_label:
+                        await log(queue, f"{tag} 🎤 Microphone is already muted (in-meeting).")
+                        break
+                    elif "Join Audio" in aria_label:
+                        await mic_btn.click(force=True)
+                        await log(queue, f"{tag} 🎤 Joined audio (in-meeting).")
+                        await page.wait_for_timeout(2000)
+                        continue  # loop again to mute
+                    elif "Mute" in aria_label:
+                        await mic_btn.click(force=True)
+                        await log(queue, f"{tag} 🎤 Microphone muted (in-meeting).")
+                        break
+                else:
+                    # JS fallback
+                    await page.evaluate("""
+                        () => {
+                            for (const btn of document.querySelectorAll('button')) {
+                                const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+                                if (label === 'mute' && !btn.disabled) { btn.click(); return; }
+                            }
+                        }
+                    """)
+                    break
+            except Exception as e:
+                if attempt == 2:
+                    await log(queue, f"{tag} ⚠️  Mic control error (in-meeting): {e}")
+            await page.wait_for_timeout(1500)
 
         # ── 11. Wait for admission ────────────────────────────────────────
         await log(queue, f"{tag} ⏳ Waiting to be admitted ...")
@@ -575,17 +585,29 @@ async def run_bot(session_id: str, req: BotRequest,
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
+            # Auto-accept any media prompts (so Zoom doesn't hang on a permission dialog)
+            # but we DO NOT grant camera permission via the browser context below,
+            # so getUserMedia for video will silently fail → no video can ever be sent.
             "--use-fake-ui-for-media-stream",
             "--use-fake-device-for-media-stream",
+            # Force the fake video device to read from /dev/null so even if something
+            # does try to open the camera, it gets nothing.
+            "--use-file-for-fake-video-capture=/dev/null",
+            # Mute any audio output so bots can't echo / feedback.
+            "--mute-audio",
+            "--autoplay-policy=no-user-gesture-required",
             "--disable-gpu",
             "--disable-extensions",
             "--no-zygote",
             "--disable-web-security",
             "--allow-running-insecure-content",
-            "--disable-features=IsolateOrigins,site-per-process",
+            "--disable-features=IsolateOrigins,site-per-process,MediaSessionService",
             "--shm-size=1gb",
             "--disable-software-rasterizer",
             "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             "--window-size=1280,720",
         ]
 
@@ -609,11 +631,38 @@ async def run_bot(session_id: str, req: BotRequest,
                 # Store browser for nuclear kill — last one wins (fine for stop)
                 session_browsers[session_id] = browser
 
+                # IMPORTANT: only grant microphone — NOT camera.
+                # Without camera permission, Zoom's Web Client cannot ever start
+                # video for this bot, regardless of UI state. This is the most
+                # reliable way to guarantee "video stays off".
                 context = await browser.new_context(
-                    permissions=["camera", "microphone"],
+                    permissions=["microphone"],
                     user_agent=USER_AGENT,
                     viewport={"width": 1280, "height": 720},
                 )
+                # Block the camera at the navigator layer as a second defense.
+                await context.add_init_script("""
+                    (() => {
+                        const origGUM = navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+                            ? navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+                            : null;
+                        if (origGUM) {
+                            navigator.mediaDevices.getUserMedia = (constraints) => {
+                                if (constraints && constraints.video) {
+                                    constraints = { ...constraints, video: false };
+                                }
+                                return origGUM(constraints);
+                            };
+                        }
+                        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+                            const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                            navigator.mediaDevices.enumerateDevices = async () => {
+                                const devs = await origEnum();
+                                return devs.filter(d => d.kind !== 'videoinput');
+                            };
+                        }
+                    })();
+                """)
                 page = await context.new_page()
 
                 try:
@@ -658,15 +707,67 @@ async def run_bot(session_id: str, req: BotRequest,
         save_history(history)
 
         winning_page = winner_page["page"]
-        await log(queue, f"🟢 In meeting! Staying for {req.stay_minutes} minute(s). (Click Stop to leave early)")
+        # Enforce a 60-minute minimum so participants actually stay for at least 1 hour.
+        effective_minutes = max(req.stay_minutes, 60)
+        if effective_minutes != req.stay_minutes:
+            await log(queue, f"ℹ️  Stay raised to minimum {effective_minutes} min.")
+        await log(queue, f"🟢 In meeting! Staying for {effective_minutes} minute(s). (Click Stop to leave early)")
 
-        # ── Stay timer ────────────────────────────────────────────────────
-        stay_seconds = req.stay_minutes * 60
+        # ── Stay timer with keepalive (re-mute / keep video off every minute) ──
+        stay_seconds = effective_minutes * 60
+        last_keepalive = 0
         for remaining in range(stay_seconds, 0, -30):
             if stop_event.is_set():
                 break
+
+            # Health check — if the winning page or browser died, bail out cleanly
+            # instead of silently sleeping for the rest of the hour.
+            try:
+                if winning_page.is_closed():
+                    await log(queue, "❌ Meeting page was closed unexpectedly.")
+                    break
+            except Exception:
+                await log(queue, "❌ Meeting page is no longer reachable.")
+                break
+
             mins, secs = divmod(remaining, 60)
             await log(queue, f"⏱️  {mins:02d}:{secs:02d} remaining ...")
+
+            # Every ~60s: re-assert mic muted + video off, and dismiss any popups
+            # (Zoom occasionally re-prompts or the host can unmute you).
+            if remaining % 60 == 0 or remaining == stay_seconds:
+                try:
+                    await winning_page.evaluate("""
+                        () => {
+                            const click = (sel) => {
+                                const el = document.querySelector(sel);
+                                if (el && !el.disabled) { el.click(); return true; }
+                                return false;
+                            };
+                            // Re-mute mic if button currently says "Mute" (i.e. mic is live)
+                            for (const btn of document.querySelectorAll('button')) {
+                                const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+                                if (label === 'mute' && !btn.disabled) { btn.click(); break; }
+                            }
+                            // Re-turn-off video if currently on
+                            for (const btn of document.querySelectorAll('button')) {
+                                const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+                                if ((label.includes('stop video') || label.includes('turn off video')) && !btn.disabled) {
+                                    btn.click(); break;
+                                }
+                            }
+                            // Dismiss any "Stay" / "OK" / "Got it" popups that could otherwise eject us
+                            for (const btn of document.querySelectorAll('button')) {
+                                const t = (btn.innerText || '').trim().toLowerCase();
+                                if (t === 'stay' || t === 'ok' || t === 'got it' || t === 'continue') {
+                                    btn.click(); break;
+                                }
+                            }
+                        }
+                    """)
+                except Exception:
+                    pass
+
             await asyncio.sleep(30)
 
         # ── Leave ─────────────────────────────────────────────────────────
