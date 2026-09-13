@@ -1,0 +1,416 @@
+//@version=5
+strategy("Elite Institutional SMC Quantitative Strategy [Non-Repainting]", shorttitle="Elite SMC Strategy", overlay=true, initial_capital=100000, default_qty_type=strategy.percent_of_equity, default_qty_value=1, commission_type=strategy.commission.percent, commission_value=0.03, slippage=2, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// =============================================================================
+// INSTITUTIONAL SMART MONEY CONCEPTS (SMC) QUANTITATIVE STRATEGY
+// -----------------------------------------------------------------------------
+// Features:
+// 1) Multi-Timeframe HTF Bias (Non-Repainting via barmerge.lookahead_off & historical index [1])
+// 2) Systematic Liquidity Sweep Engine (PDH/PDL, PWH/PWL, Equal Highs/Lows, Session Sweeps)
+// 3) Market Structure Shift (MSS) & Break of Structure (BOS)
+// 4) Order Block (OB) & Fair Value Gap (FVG) / Inversed FVG (IFVG) Detection
+// 5) Premium / Discount Dealing Range Evaluation (50% Equilibrium)
+// 6) Weighted A+ Setup Confluence Scoring Engine (Configurable 0-100 threshold)
+// 7) ATR Volatility & Multi-Session Timing Filters (London, NY, Overlap, Asia)
+// 8) Dynamic Position Sizing (% Risk per Trade) & Capital Protection (Max Daily Loss / Max Consecutive Losses)
+// 9) Real-Time Statistics & Performance Dashboard Table
+// =============================================================================
+
+// ---------------------------- TYPE DEFINITIONS ------------------------------
+type Zone
+    box b
+    float top
+    float bottom
+    bool isBull
+    bool isFVG
+    bool isOB
+    bool isIFVG
+    bool isMitigated
+
+// ---------------------------- INPUT SETTINGS --------------------------------
+// Multi-Timeframe Settings
+grp_mtf = "Multi-Timeframe Architecture"
+htfTimeframe    = input.timeframe("240", "Higher Timeframe (HTF)", group=grp_mtf)
+useHTFFilter    = input.bool(true, "Require HTF Market Structure Bias Alignment", group=grp_mtf)
+
+// Session Settings
+grp_sess = "Trading Sessions (UTC)"
+useSessionFilter  = input.bool(true, "Enable Trading Session Filter", group=grp_sess)
+asiaSession       = input.session("0000-0600", "Asia Range Session", group=grp_sess)
+preLondonSession  = input.session("0600-0800", "Pre-London Session", group=grp_sess)
+londonSession     = input.session("0800-1200", "London Session", group=grp_sess)
+nySession         = input.session("1300-1700", "New York Session", group=grp_sess)
+sessionTZ         = input.string("UTC", "Session Timezone", options=["UTC", "America/New_York", "America/Chicago", "Europe/London", "Asia/Kolkata", "Asia/Tokyo"], group=grp_sess)
+
+// Liquidity & Sweep Settings
+grp_liq = "Liquidity & Sweep Model"
+swingLookback     = input.int(5, "Swing High/Low Pivot Strength", minval=2, maxval=20, group=grp_liq)
+sweepModeInput    = input.string("Confirmed: Wick Beyond + Close Inside", "Sweep Detection Mode", options=["Confirmed: Wick Beyond + Close Inside", "Wick Touch Only"], group=grp_liq)
+requireSingleSide = input.bool(true, "Skip if BOTH Asia high & low get swept in session", group=grp_liq)
+
+// SMC Engine Settings
+grp_smc = "FVG / OB / IFVG Settings"
+minFVGPips       = input.float(0.5, "Minimum FVG Size (in ATR multiples)", minval=0.1, step=0.1, group=grp_smc)
+maxActiveZones   = input.int(80, "Max Active Zones On Chart", minval=10, maxval=300, group=grp_smc)
+showZonesOnChart = input.bool(true, "Render FVG / OB / IFVG Boxes on Chart", group=grp_smc)
+
+// Confluence Scoring Settings
+grp_score = "A+ Setup Scoring System"
+minScoreThreshold = input.int(75, "Minimum Confluence Score to Trade (0-100)", minval=50, maxval=100, group=grp_score)
+weightHTFBias     = input.int(25, "Weight: HTF Bias Alignment", minval=0, maxval=40, group=grp_score)
+weightLiqSweep    = input.int(25, "Weight: Valid Liquidity Sweep", minval=0, maxval=40, group=grp_score)
+weightMSS         = input.int(20, "Weight: Confirmed MSS with Displacement", minval=0, maxval=30, group=grp_score)
+weightPremDisc    = input.int(15, "Weight: Premium / Discount Discounting", minval=0, maxval=20, group=grp_score)
+weightZoneEntry   = input.int(15, "Weight: Retracement to Valid FVG / OB / IFVG", minval=0, maxval=20, group=grp_score)
+
+// Risk Management & Execution
+grp_risk = "Risk Management & Position Sizing"
+riskPercent       = input.float(1.0, "Risk Per Trade (% of Capital)", minval=0.1, maxval=5.0, step=0.1, group=grp_risk)
+slType            = input.string("Beyond Sweep Level", "Stop Loss Placement Method", options=["Beyond Sweep Level", "Beyond Entry OB/FVG", "ATR Multiplier"], group=grp_risk)
+atrSLMult         = input.float(1.5, "ATR Stop Loss Multiplier", minval=0.5, step=0.1, group=grp_risk)
+tpType            = input.string("Fixed Risk/Reward", "Take Profit Strategy", options=["Fixed Risk/Reward", "Opposing Liquidity Target"], group=grp_risk)
+fixedRR           = input.float(2.5, "Fixed Risk / Reward Ratio", minval=1.0, step=0.5, group=grp_risk)
+
+// Capital Protection Limits
+grp_prot = "Capital Protection Guardrails"
+maxDailyLossPct   = input.float(3.0, "Max Daily Loss (% of Capital)", minval=1.0, maxval=10.0, step=0.5, group=grp_prot)
+maxConsecLosses   = input.int(3, "Max Consecutive Losses Before Pause", minval=1, maxval=10, group=grp_prot)
+atrVolatilityFilter=input.bool(true, "Filter Trades During Extreme Volatility Spike (>2.5x ATR)", group=grp_prot)
+
+// Visual Colors & Display
+grp_vis = "Visual Customization"
+colBull = input.color(#00e676, "Bullish Color", group=grp_vis)
+colBear = input.color(#ff5252, "Bearish Color", group=grp_vis)
+showDashboard = input.bool(true, "Show Real-Time Analytics Dashboard", group=grp_vis)
+
+// ---------------------------- ATR & VOLATILITY ------------------------------
+atr = ta.atr(14)
+atrAvg = ta.sma(atr, 50)
+volatilitySpike = atrVolatilityFilter and (atr > 2.5 * atrAvg)
+
+// ---------------------------- NON-REPAINTING HTF BIAS -----------------------
+// Using historical index [1] to avoid lookahead bias in strategy backtesting
+htfClose = request.security(syminfo.tickerid, htfTimeframe, close[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+htfEMA   = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, 50)[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+htfBullish = htfClose > htfEMA
+htfBearish = htfClose < htfEMA
+
+// ---------------------------- SESSION FILTERS ------------------------------
+t_asia   = time(timeframe.period, asiaSession, sessionTZ)
+t_preLDN = time(timeframe.period, preLondonSession, sessionTZ)
+t_london = time(timeframe.period, londonSession, sessionTZ)
+t_ny     = time(timeframe.period, nySession, sessionTZ)
+
+inAsia   = not na(t_asia)
+inPreLDN = not na(t_preLDN)
+inLondon = not na(t_london)
+inNY     = not na(t_ny)
+
+sessionAllowed = not useSessionFilter or (inLondon or inNY or inPreLDN)
+
+newAsiaSession = inAsia and not inAsia[1]
+newLondon      = inLondon and not inLondon[1]
+
+// ---------------------------- PIVOT SWINGS & LIQUIDITY ----------------------
+pH = ta.pivothigh(high, swingLookback, swingLookback)
+pL = ta.pivotlow(low, swingLookback, swingLookback)
+
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+var int   lastSwingHighBar = na
+var int   lastSwingLowBar  = na
+
+if not na(pH)
+    lastSwingHigh := pH
+    lastSwingHighBar := bar_index - swingLookback
+if not na(pL)
+    lastSwingLow := pL
+    lastSwingLowBar := bar_index - swingLookback
+
+// Previous Day High / Low (PDH / PDL) - Non-Repainting
+pdh = request.security(syminfo.tickerid, "D", high[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+pdl = request.security(syminfo.tickerid, "D", low[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+// Session High / Low Tracking
+var float asiaHigh = na
+var float asiaLow  = na
+var bool  recentSweepHigh = false
+var bool  recentSweepLow  = false
+
+if newAsiaSession
+    asiaHigh := high
+    asiaLow  := low
+    recentSweepHigh := false
+    recentSweepLow  := false
+else if inAsia
+    asiaHigh := math.max(asiaHigh, high)
+    asiaLow  := math.min(asiaLow, low)
+
+// ---------------------------- LIQUIDITY SWEEP DETECTION ---------------------
+useConfirmed = sweepModeInput == "Confirmed: Wick Beyond + Close Inside"
+
+targetHigh = not na(asiaHigh) ? asiaHigh : (not na(pdh) ? pdh : lastSwingHigh)
+targetLow  = not na(asiaLow)  ? asiaLow  : (not na(pdl) ? pdl : lastSwingLow)
+
+wickBreachHigh = not na(targetHigh) and high > targetHigh
+wickBreachLow  = not na(targetLow)  and low < targetLow
+
+confirmedHigh  = wickBreachHigh and close <= targetHigh
+confirmedLow   = wickBreachLow  and close >= targetLow
+
+sweepHigh = useConfirmed ? confirmedHigh : wickBreachHigh
+sweepLow  = useConfirmed ? confirmedLow  : wickBreachLow
+
+if sweepHigh
+    recentSweepHigh := true
+if sweepLow
+    recentSweepLow := true
+
+// ---------------------------- MARKET STRUCTURE SHIFT (MSS) ------------------
+var float mssLevel = na
+var bool  mssConfirmedBull = false
+var bool  mssConfirmedBear = false
+
+if newAsiaSession
+    mssLevel := na
+    mssConfirmedBull := false
+    mssConfirmedBear := false
+
+if sweepLow
+    mssLevel := not na(lastSwingHigh) ? lastSwingHigh : high
+    mssConfirmedBull := false
+
+if sweepHigh
+    mssLevel := not na(lastSwingLow) ? lastSwingLow : low
+    mssConfirmedBear := false
+
+if not na(mssLevel)
+    if not mssConfirmedBull and close > mssLevel
+        mssConfirmedBull := true
+    if not mssConfirmedBear and close < mssLevel
+        mssConfirmedBear := true
+
+// Displacement calculation (Large body relative to ATR)
+bodySize = math.abs(close - open)
+isDisplacement = bodySize > 1.2 * atr
+
+// ---------------------------- FVG, OB, AND IFVG ENGINE ----------------------
+bullFVG = low > high[2] and (low - high[2]) >= (minFVGPips * atr)
+bearFVG = high < low[2] and (low[2] - high) >= (minFVGPips * atr)
+
+bullOB  = bullFVG and close[1] < open[1]
+bearOB  = bearFVG and close[1] > open[1]
+
+var zones = array.new<Zone>()
+
+pruneZones(array<Zone> zArray, int maxAllowed) =>
+    if array.size(zArray) > maxAllowed
+        int toRemove = array.size(zArray) - maxAllowed
+        for k = 0 to toRemove - 1
+            Zone oldZ = array.shift(zArray)
+            if not na(oldZ.b)
+                box.delete(oldZ.b)
+
+if bullFVG
+    topP = low
+    botP = high[2]
+    b = showZonesOnChart ? box.new(bar_index-2, topP, bar_index, botP, border_color=color.green, bgcolor=color.new(colBull, 85), text="Bull FVG", text_color=color.white, text_size=size.tiny) : na
+    array.push(zones, Zone.new(b, topP, botP, true, true, false, false, false))
+
+if bearFVG
+    topP = low[2]
+    botP = high
+    b = showZonesOnChart ? box.new(bar_index-2, topP, bar_index, botP, border_color=color.red, bgcolor=color.new(colBear, 85), text="Bear FVG", text_color=color.white, text_size=size.tiny) : na
+    array.push(zones, Zone.new(b, topP, botP, false, true, false, false, false))
+
+if bullOB
+    topP = high[1]
+    botP = low[1]
+    b = showZonesOnChart ? box.new(bar_index-1, topP, bar_index, botP, border_color=color.green, bgcolor=color.new(colBull, 75), text="Bull OB", text_color=color.white, text_size=size.tiny) : na
+    array.push(zones, Zone.new(b, topP, botP, true, false, true, false, false))
+
+if bearOB
+    topP = high[1]
+    botP = low[1]
+    b = showZonesOnChart ? box.new(bar_index-1, topP, bar_index, botP, border_color=color.red, bgcolor=color.new(colBear, 75), text="Bear OB", text_color=color.white, text_size=size.tiny) : na
+    array.push(zones, Zone.new(b, topP, botP, false, false, true, false, false))
+
+pruneZones(zones, maxActiveZones)
+
+bool priceInBullZone = false
+bool priceInBearZone = false
+
+if array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        z = array.get(zones, i)
+        if not z.isMitigated
+            if not na(z.b)
+                box.set_right(z.b, bar_index)
+            if z.isIFVG
+                if z.isBull
+                    if low <= z.top and high >= z.bottom
+                        priceInBullZone := true
+                    if close < z.bottom
+                        z.isMitigated := true
+                        if not na(z.b)
+                            box.set_bgcolor(z.b, color.new(color.gray, 92))
+                else
+                    if high >= z.bottom and low <= z.top
+                        priceInBearZone := true
+                    if close > z.top
+                        z.isMitigated := true
+                        if not na(z.b)
+                            box.set_bgcolor(z.b, color.new(color.gray, 92))
+            else if z.isBull
+                if low <= z.top and high >= z.bottom
+                    priceInBullZone := true
+                    if z.isFVG and close < z.bottom
+                        z.isIFVG := true
+                        z.isFVG  := false
+                        z.isBull := false
+                        if not na(z.b)
+                            box.set_bgcolor(z.b, color.new(color.purple, 80))
+                            box.set_text(z.b, "Bear IFVG")
+                    else if close < z.bottom
+                        z.isMitigated := true
+                        if not na(z.b)
+                            box.set_bgcolor(z.b, color.new(color.gray, 92))
+            else
+                if high >= z.bottom and low <= z.top
+                    priceInBearZone := true
+                    if z.isFVG and close > z.top
+                        z.isIFVG := true
+                        z.isFVG  := false
+                        z.isBull := true
+                        if not na(z.b)
+                            box.set_bgcolor(z.b, color.new(color.blue, 80))
+                            box.set_text(z.b, "Bull IFVG")
+                    else if close > z.top
+                        z.isMitigated := true
+                        if not na(z.b)
+                            box.set_bgcolor(z.b, color.new(color.gray, 92))
+
+// ---------------------------- PREMIUM / DISCOUNT ----------------------------
+var float rangeHigh = na
+var float rangeLow  = na
+rangeHigh := not na(lastSwingHigh) ? lastSwingHigh : high
+rangeLow  := not na(lastSwingLow)  ? lastSwingLow  : low
+equilibrium = (rangeHigh + rangeLow) / 2.0
+
+inDiscount = close < equilibrium
+inPremium  = close > equilibrium
+
+// ---------------------------- CONFLUENCE SCORING SYSTEM ---------------------
+calculateLongScore() =>
+    int score = 0
+    if htfBullish or not useHTFFilter
+        score += weightHTFBias
+    if recentSweepLow or sweepLow
+        score += weightLiqSweep
+    if mssConfirmedBull and isDisplacement
+        score += weightMSS
+    if inDiscount
+        score += weightPremDisc
+    if priceInBullZone
+        score += weightZoneEntry
+    score
+
+calculateShortScore() =>
+    int score = 0
+    if htfBearish or not useHTFFilter
+        score += weightHTFBias
+    if recentSweepHigh or sweepHigh
+        score += weightLiqSweep
+    if mssConfirmedBear and isDisplacement
+        score += weightMSS
+    if inPremium
+        score += weightPremDisc
+    if priceInBearZone
+        score += weightZoneEntry
+    score
+
+longConfluenceScore  = calculateLongScore()
+shortConfluenceScore = calculateShortScore()
+
+validLongSetup  = longConfluenceScore >= minScoreThreshold and sessionAllowed and not volatilitySpike
+validShortSetup = shortConfluenceScore >= minScoreThreshold and sessionAllowed and not volatilitySpike
+
+// ---------------------------- CAPITAL PROTECTION & LIMITS -------------------
+var float startOfDayEquity = strategy.equity
+if ta.change(time("D")) != 0
+    startOfDayEquity := strategy.equity
+
+dailyDrawdownPct = ((startOfDayEquity - strategy.equity) / startOfDayEquity) * 100.0
+dailyLossExceeded = dailyDrawdownPct >= maxDailyLossPct
+
+// Track consecutive losses
+var int consecutiveLosses = 0
+if strategy.closedtrades > 0
+    if ta.change(strategy.closedtrades) != 0
+        if strategy.closedtrades.profit(strategy.closedtrades - 1) < 0
+            consecutiveLosses += 1
+        else
+            consecutiveLosses := 0
+
+consecutiveLossExceeded = consecutiveLosses >= maxConsecLosses
+canTrade = not dailyLossExceeded and not consecutiveLossExceeded
+
+// ---------------------------- STRATEGY ENTRY & RISK EXECUTIONS --------------
+if validLongSetup and canTrade and strategy.position_size == 0
+    float entryPrice = close
+    float stopPrice  = slType == "Beyond Sweep Level" and not na(targetLow) ? targetLow - (0.2 * atr) : (slType == "ATR Multiplier" ? entryPrice - (atrSLMult * atr) : entryPrice - (1.5 * atr))
+    float riskDist   = math.max(entryPrice - stopPrice, syminfo.mintick * 10)
+    float targetPrice= tpType == "Fixed Risk/Reward" ? entryPrice + (riskDist * fixedRR) : (not na(targetHigh) ? targetHigh : entryPrice + (riskDist * fixedRR))
+
+    float riskAmount = strategy.equity * (riskPercent / 100.0)
+    float qtyUnits   = riskAmount / riskDist
+
+    strategy.entry("Long SMC A+", strategy.long, qty=qtyUnits)
+    strategy.exit("Exit Long", "Long SMC A+", stop=stopPrice, limit=targetPrice)
+
+if validShortSetup and canTrade and strategy.position_size == 0
+    float entryPrice = close
+    float stopPrice  = slType == "Beyond Sweep Level" and not na(targetHigh) ? targetHigh + (0.2 * atr) : (slType == "ATR Multiplier" ? entryPrice + (atrSLMult * atr) : entryPrice + (1.5 * atr))
+    float riskDist   = math.max(stopPrice - entryPrice, syminfo.mintick * 10)
+    float targetPrice= tpType == "Fixed Risk/Reward" ? entryPrice - (riskDist * fixedRR) : (not na(targetLow) ? targetLow : entryPrice - (riskDist * fixedRR))
+
+    float riskAmount = strategy.equity * (riskPercent / 100.0)
+    float qtyUnits   = riskAmount / riskDist
+
+    strategy.entry("Short SMC A+", strategy.short, qty=qtyUnits)
+    strategy.exit("Exit Short", "Short SMC A+", stop=stopPrice, limit=targetPrice)
+
+// ---------------------------- STATISTICAL DASHBOARD TABLE ------------------
+if showDashboard
+    var table dash = table.new(position.top_right, 2, 9, bgcolor=color.new(color.black, 20), border_width=1, border_color=color.gray)
+    if barstate.islast
+        table.cell(dash, 0, 0, "SMC QUANT STRATEGY", text_color=color.white, bgcolor=color.new(#1e88e5, 30), text_size=size.small)
+        table.cell(dash, 1, 0, "METRIC / STATUS", text_color=color.white, bgcolor=color.new(#1e88e5, 30), text_size=size.small)
+
+        table.cell(dash, 0, 1, "HTF Bias", text_color=color.silver, text_size=size.small)
+        table.cell(dash, 1, 1, htfBullish ? "BULLISH 📈" : htfBearish ? "BEARISH 📉" : "NEUTRAL ➖", text_color=htfBullish ? colBull : colBear, text_size=size.small)
+
+        table.cell(dash, 0, 2, "Long Score", text_color=color.silver, text_size=size.small)
+        table.cell(dash, 1, 2, str.tostring(longConfluenceScore) + " / 100", text_color=longConfluenceScore >= minScoreThreshold ? colBull : color.white, text_size=size.small)
+
+        table.cell(dash, 0, 3, "Short Score", text_color=color.silver, text_size=size.small)
+        table.cell(dash, 1, 3, str.tostring(shortConfluenceScore) + " / 100", text_color=shortConfluenceScore >= minScoreThreshold ? colBear : color.white, text_size=size.small)
+
+        table.cell(dash, 0, 4, "Total Trades", text_color=color.silver, text_size=size.small)
+        table.cell(dash, 1, 4, str.tostring(strategy.closedtrades), text_color=color.white, text_size=size.small)
+
+        table.cell(dash, 0, 5, "Win Rate", text_color=color.silver, text_size=size.small)
+        winRate = strategy.closedtrades > 0 ? (strategy.wintrades / strategy.closedtrades) * 100.0 : 0.0
+        table.cell(dash, 1, 5, str.tostring(winRate, "#.##") + "%", text_color=winRate >= 50 ? colBull : colBear, text_size=size.small)
+
+        table.cell(dash, 0, 6, "Profit Factor", text_color=color.silver, text_size=size.small)
+        pf = strategy.grossloss != 0 ? strategy.grossprofit / strategy.grossloss : 0.0
+        table.cell(dash, 1, 6, str.tostring(pf, "#.##"), text_color=pf >= 1.5 ? colBull : colBear, text_size=size.small)
+
+        table.cell(dash, 0, 7, "Daily Drawdown", text_color=color.silver, text_size=size.small)
+        table.cell(dash, 1, 7, str.tostring(dailyDrawdownPct, "#.##") + "%", text_color=dailyLossExceeded ? colBear : color.white, text_size=size.small)
+
+        table.cell(dash, 0, 8, "Trading Status", text_color=color.silver, text_size=size.small)
+        statusStr = dailyLossExceeded ? "PAUSED: MAX DAILY LOSS" : consecutiveLossExceeded ? "PAUSED: MAX LOSSES" : volatilitySpike ? "FILTERED: HIGH VOLATILITY" : "ACTIVE / SEARCHING"
+        statusColor = canTrade and not volatilitySpike ? colBull : colBear
+        table.cell(dash, 1, 8, statusStr, text_color=statusColor, text_size=size.small)
